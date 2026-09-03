@@ -62,9 +62,18 @@ async function secretMatches(actual: string, expected: string): Promise<boolean>
   return hmacVerify(actual, "telegram-webhook-secret", signature);
 }
 
-function normalize(update: TelegramUpdate, config: Record<string, string>): ConnectorEvent | null {
+// The reason rides back to the caller so the integration record can say WHY a
+// message never reached the agent. An allowlist or a mention rule discarding
+// every update is otherwise indistinguishable from a dead bridge, which is
+// exactly how it was read on 2026-09-03.
+type Ignored = { ignored: "unsupported_update" | "not_allowlisted" | "group_mention_required" };
+
+function normalize(
+  update: TelegramUpdate,
+  config: Record<string, string>,
+): ConnectorEvent | Ignored {
   const message = update.message ?? update.edited_message;
-  if (!message || !Number.isInteger(update.update_id)) return null;
+  if (!message || !Number.isInteger(update.update_id)) return { ignored: "unsupported_update" };
   const users = csvSet(config.allowed_user_ids);
   const chats = csvSet(config.allowed_chat_ids);
   if (users.size === 0 && chats.size === 0) {
@@ -72,13 +81,15 @@ function normalize(update: TelegramUpdate, config: Record<string, string>): Conn
   }
   const userID = message.from ? String(message.from.id) : "";
   const chatID = String(message.chat.id);
-  if (!users.has(userID) && !chats.has(chatID)) return null;
+  // Either side admits the message: an allowlisted chat lets everyone in it
+  // through, and an allowlisted user is reachable from anywhere.
+  if (!users.has(userID) && !chats.has(chatID)) return { ignored: "not_allowlisted" };
   if (
     message.chat.type !== "private" &&
     enabled(config.group_require_mention) &&
     !message.entities?.some((entity) => entity.type === "mention")
   ) {
-    return null;
+    return { ignored: "group_mention_required" };
   }
 
   let content = message.text ?? message.caption ?? "";
@@ -128,9 +139,9 @@ async function webhook(ctx: ConnectorCtx, request: Request): Promise<Response> {
   } catch {
     return new Response("Bad JSON", { status: 400 });
   }
-  let event: ConnectorEvent | null;
+  let outcome: ConnectorEvent | Ignored;
   try {
-    event = normalize(update, ctx.config);
+    outcome = normalize(update, ctx.config);
   } catch (error) {
     ctx.setStatus({
       state: "error",
@@ -138,7 +149,10 @@ async function webhook(ctx: ConnectorCtx, request: Request): Promise<Response> {
     });
     return new Response("Connector misconfigured", { status: 500 });
   }
-  if (!event) return Response.json({ status: "ignored" });
+  if ("ignored" in outcome) {
+    return Response.json({ status: "ignored", reason: outcome.ignored });
+  }
+  const event = outcome;
   const result = await ctx.ingest(event);
   ctx.setStatus({ state: "webhook" });
   return Response.json({ status: result.status });
